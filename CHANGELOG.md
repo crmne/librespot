@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [playback] Keep a cached file whose audio key Spotify refused, and stop the load with `AudioKeyUnavailable`, instead of removing the file as broken, downloading it again and asking for the refused key once more
 - [playback] Read each local file once per process, and again only when its size or modification time changes, instead of reading every file in `PlayerConfig::local_file_directories` each time a player is created; and read at most 2 MiB of a file past its leading tags, so a file whose audio can't be found, such as a video, is no longer searched to its end
 - [playback] Stop loading a track once the player no longer waits for it, such as after skipping past it, instead of finishing the load in the background
 - [core] Ask for audio keys one at a time and at least 200 ms apart, and after Spotify refuses one wait 3, then 5, then 10 seconds before asking for another, so a burst of requests no longer prolongs a run of refusals; `AudioKeyManager::request` asks again for a refused key up to three times
