@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [playback] Fall back to matching local files by exact artist, album, and title with the uniquely closest duration within 3% (clamped to 2–15 seconds) when a playlist's `spotify:local:` duration differs slightly from the probed file length
 - [playback] Keep a cached file whose audio key Spotify refused, and stop the load with `AudioKeyUnavailable`, instead of removing the file as broken, downloading it again and asking for the refused key once more
 - [playback] Read each local file once per process, and again only when its size or modification time changes, instead of reading every file in `PlayerConfig::local_file_directories` each time a player is created; and read at most 2 MiB of a file past its leading tags, so a file whose audio can't be found, such as a video, is no longer searched to its end
 - [playback] Stop loading a track once the player no longer waits for it, such as after skipping past it, instead of finishing the load in the background
