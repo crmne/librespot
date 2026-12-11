@@ -1,9 +1,11 @@
 use crate::symphonia_util;
 use librespot_core::{Error, SpotifyUri};
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
     fs,
     fs::File,
+    hash::{Hash, Hasher},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, PoisonError},
@@ -48,28 +50,175 @@ struct LocalFileIndex(HashMap<PathBuf, IndexedFile>);
 
 static INDEX: LazyLock<Mutex<LocalFileIndex>> = LazyLock::new(Default::default);
 
+#[derive(Clone, Debug, Eq)]
+struct MetadataKey {
+    artist: String,
+    album_title: String,
+    track_title: String,
+}
+
+trait MetadataLookupKey {
+    fn parts(&self) -> (&str, &str, &str);
+}
+
+impl MetadataLookupKey for MetadataKey {
+    fn parts(&self) -> (&str, &str, &str) {
+        (&self.artist, &self.album_title, &self.track_title)
+    }
+}
+
+impl MetadataLookupKey for (&str, &str, &str) {
+    fn parts(&self) -> (&str, &str, &str) {
+        *self
+    }
+}
+
+impl PartialEq for MetadataKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Hash for MetadataKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn MetadataLookupKey + 'a> for MetadataKey {
+    fn borrow(&self) -> &(dyn MetadataLookupKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn MetadataLookupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn MetadataLookupKey + '_ {}
+
+impl Hash for dyn MetadataLookupKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
 /// The local files the player can play, by the `spotify:local:` URI each
 /// one is known by in a playlist.
-#[derive(Default)]
-pub struct LocalFileLookup(HashMap<SpotifyUri, PathBuf>);
+#[derive(Default, Debug)]
+pub struct LocalFileLookup {
+    exact: HashMap<SpotifyUri, PathBuf>,
+    by_metadata: HashMap<MetadataKey, Vec<(Duration, PathBuf)>>,
+}
+
+/// How far a local file's duration may drift from the playlist URI's whole
+/// seconds (covering rounding, CBR estimation drift, and Windows header bugs)
+/// when artist, album, and title already match.
+fn duration_tolerance(expected: Duration) -> Duration {
+    let percent = expected.as_secs().saturating_mul(3).div_ceil(100);
+    Duration::from_secs(percent.clamp(2, 15))
+}
 
 impl LocalFileLookup {
+    fn insert(&mut self, uri: SpotifyUri, path: PathBuf) {
+        if let SpotifyUri::Local {
+            ref artist,
+            ref album_title,
+            ref track_title,
+            duration,
+        } = uri
+        {
+            let key = MetadataKey {
+                artist: artist.clone(),
+                album_title: album_title.clone(),
+                track_title: track_title.clone(),
+            };
+            let candidates = self.by_metadata.entry(key).or_default();
+            if let Some(existing) = candidates.iter_mut().find(|(d, _)| *d == duration) {
+                existing.1 = path.clone();
+            } else {
+                candidates.push((duration, path.clone()));
+            }
+        }
+        self.exact.insert(uri, path);
+    }
+
     /// The file a `spotify:local:` URI plays from.
+    ///
+    /// Matches an exact `spotify:local:` URI first, and otherwise falls back
+    /// to a track with the same artist, album, and title whose duration is
+    /// uniquely closest within 3% (clamped to 2–15 seconds).
     pub fn get(&self, uri: &SpotifyUri) -> Option<&Path> {
-        self.0.get(uri).map(PathBuf::as_path)
+        if let Some(path) = self.exact.get(uri) {
+            return Some(path.as_path());
+        }
+        let SpotifyUri::Local {
+            artist,
+            album_title,
+            track_title,
+            duration,
+        } = uri
+        else {
+            return None;
+        };
+        let key: &dyn MetadataLookupKey =
+            &(artist.as_str(), album_title.as_str(), track_title.as_str());
+        let candidates = self.by_metadata.get(key)?;
+        let tolerance = duration_tolerance(*duration);
+        let mut best: Option<(Duration, &Path)> = None;
+        let mut tied = false;
+
+        for (candidate_duration, path) in candidates {
+            let diff = candidate_duration.abs_diff(*duration);
+            if diff > tolerance {
+                continue;
+            }
+            match best {
+                None => {
+                    best = Some((diff, path.as_path()));
+                    tied = false;
+                }
+                Some((best_diff, _)) if diff < best_diff => {
+                    best = Some((diff, path.as_path()));
+                    tied = false;
+                }
+                Some((best_diff, _)) if diff == best_diff => {
+                    tied = true;
+                }
+                Some(_) => {}
+            }
+        }
+
+        if tied {
+            None
+        } else {
+            best.map(|(_, path)| path)
+        }
     }
 
     /// Every file found, with its URI, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&SpotifyUri, &Path)> {
-        self.0.iter().map(|(uri, path)| (uri, path.as_path()))
+        self.exact.iter().map(|(uri, path)| (uri, path.as_path()))
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.exact.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.exact.is_empty()
+    }
+}
+
+impl FromIterator<(SpotifyUri, PathBuf)> for LocalFileLookup {
+    fn from_iter<T: IntoIterator<Item = (SpotifyUri, PathBuf)>>(iter: T) -> Self {
+        let mut lookup = Self::default();
+        for (uri, path) in iter {
+            lookup.insert(uri, path);
+        }
+        lookup
     }
 }
 
@@ -94,7 +243,7 @@ impl LocalFileIndex {
         directories: &[PathBuf],
         mut read: impl FnMut(&Path, &str) -> Result<SpotifyUri, Error>,
     ) -> LocalFileLookup {
-        let mut lookup = LocalFileLookup(HashMap::new());
+        let mut lookup = LocalFileLookup::default();
         let mut seen = HashSet::new();
 
         for path in directories {
@@ -144,7 +293,7 @@ impl LocalFileIndex {
                 if SUPPORTED_FILE_EXTENSIONS.contains(&lowercase_extension.as_str()) {
                     seen.insert(path.clone());
                     if let Some(uri) = self.uri_of(&path, file_extension, read) {
-                        accumulator.0.insert(uri, path);
+                        accumulator.insert(uri, path);
                     }
                 }
             }
@@ -451,7 +600,7 @@ mod tests {
         let mut index = LocalFileIndex::default();
 
         let lookup = index.scan(&dirs, read);
-        assert_eq!(lookup.0.len(), 2);
+        assert_eq!(lookup.len(), 2);
         assert_eq!(reads.borrow().len(), 2);
 
         // Nothing changed: nothing is read, and the lookup is the same.
@@ -478,7 +627,7 @@ mod tests {
             read_now,
             vec![sub.join("three.mp3"), folder.0.join("one.mp3")]
         );
-        assert_eq!(lookup.0.len(), 3);
+        assert_eq!(lookup.len(), 3);
         assert_eq!(lookup.get(&local("one", 3)), None);
         assert!(lookup.get(&local("one, retagged", 13)).is_some());
         assert!(lookup.get(&local("three", 5)).is_some());
@@ -488,7 +637,7 @@ mod tests {
         reads.borrow_mut().clear();
         let lookup = index.scan(&dirs, read);
         assert!(reads.borrow().is_empty());
-        assert_eq!(lookup.0.len(), 2);
+        assert_eq!(lookup.len(), 2);
         assert_eq!(lookup.get(&local("two", 3)), None);
         assert!(!index.0.contains_key(&sub.join("two.flac")));
 
@@ -518,8 +667,8 @@ mod tests {
         let dirs = [folder.0.clone()];
         let mut index = LocalFileIndex::default();
 
-        assert!(index.scan(&dirs, read).0.is_empty());
-        assert!(index.scan(&dirs, read).0.is_empty());
+        assert!(index.scan(&dirs, read).is_empty());
+        assert!(index.scan(&dirs, read).is_empty());
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
@@ -539,7 +688,7 @@ mod tests {
         index.scan(std::slice::from_ref(&first.0), read);
         index.scan(std::slice::from_ref(&second.0), read);
         let lookup = index.scan(&[first.0.clone(), second.0.clone()], read);
-        assert_eq!(lookup.0.len(), 2);
+        assert_eq!(lookup.len(), 2);
         assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
@@ -676,5 +825,121 @@ mod tests {
 
         let mut plain = io::Cursor::new(cbr_mp3(4));
         assert_eq!(leading_tags_len(&mut plain, 4 * 417).unwrap(), 0);
+    }
+
+    fn local_full(artist: &str, album: &str, title: &str, seconds: u64) -> SpotifyUri {
+        SpotifyUri::Local {
+            artist: artist.to_owned(),
+            album_title: album.to_owned(),
+            track_title: title.to_owned(),
+            duration: Duration::from_secs(seconds),
+        }
+    }
+
+    #[test]
+    fn duration_fallback_matches_small_drift_and_rejects_large_differences() {
+        let lookup: LocalFileLookup = [
+            (
+                local_full("Artist+One", "Album+One", "Track+One", 135),
+                PathBuf::from("/music/TrackOne.mp3"),
+            ),
+            (
+                local_full("Artist+One", "Album+Two", "Track+Two", 148),
+                PathBuf::from("/music/TrackTwo.mp3"),
+            ),
+            (
+                local_full("Artist+One", "Album+Three", "Track+Three", 120),
+                PathBuf::from("/music/TrackThree.mp3"),
+            ),
+            (
+                local_full("Artist+Two", "Album+Four", "Track+Four", 194),
+                PathBuf::from("/music/TrackFour.mp3"),
+            ),
+            (
+                local_full("Artist", "Album", "Song", 180),
+                PathBuf::from("/music/Song.mp3"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        // 1s CBR estimation and rounding drift
+        assert_eq!(
+            lookup.get(&local_full("Artist+One", "Album+One", "Track+One", 134)),
+            Some(Path::new("/music/TrackOne.mp3"))
+        );
+        assert_eq!(
+            lookup.get(&local_full("Artist+One", "Album+Two", "Track+Two", 149)),
+            Some(Path::new("/music/TrackTwo.mp3"))
+        );
+
+        // ~2.4% Windows 64 kbps LAME Info-header drift
+        assert_eq!(
+            lookup.get(&local_full("Artist+One", "Album+Three", "Track+Three", 123)),
+            Some(Path::new("/music/TrackThree.mp3"))
+        );
+        assert_eq!(
+            lookup.get(&local_full("Artist+Two", "Album+Four", "Track+Four", 199)),
+            Some(Path::new("/music/TrackFour.mp3"))
+        );
+
+        // Large difference (e.g., remix or extended cut) must not match
+        assert_eq!(
+            lookup.get(&local_full("Artist", "Album", "Song", 240)),
+            None
+        );
+
+        // Differently spelled metadata (e.g., %20 vs +) must not match
+        assert_eq!(
+            lookup.get(&local_full(
+                "Artist%20One",
+                "Album%20One",
+                "Track%20One",
+                134
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn duration_fallback_prefers_exact_then_closest_and_rejects_ties() {
+        let lookup: LocalFileLookup = [
+            (
+                local_full("Artist", "Album", "Track", 179),
+                PathBuf::from("/music/179.mp3"),
+            ),
+            (
+                local_full("Artist", "Album", "Track", 181),
+                PathBuf::from("/music/181.mp3"),
+            ),
+            (
+                local_full("Artist", "Album", "Track", 184),
+                PathBuf::from("/music/184.mp3"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        // Exact distance tie (179 vs 181 around 180) is ambiguous
+        assert_eq!(
+            lookup.get(&local_full("Artist", "Album", "Track", 180)),
+            None
+        );
+        // Uniquely closest within tolerance (184 vs 181 for 183 -> 184 wins)
+        assert_eq!(
+            lookup.get(&local_full("Artist", "Album", "Track", 183)),
+            Some(Path::new("/music/184.mp3"))
+        );
+
+        // Adding an exact 180s entry resolves 180 unambiguously
+        let mut with_exact = lookup;
+        with_exact.insert(
+            local_full("Artist", "Album", "Track", 180),
+            PathBuf::from("/music/180.mp3"),
+        );
+        assert_eq!(
+            with_exact.get(&local_full("Artist", "Album", "Track", 180)),
+            Some(Path::new("/music/180.mp3"))
+        );
     }
 }
